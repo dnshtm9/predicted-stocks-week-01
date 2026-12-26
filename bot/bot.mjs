@@ -2,20 +2,19 @@
 // Kestrel Momentum - live US-equities paper trading bot for make.fun's
 // "Race a live US equities bot on predicted.gg for a week" (predicted-stocks-week-01).
 //
-// Strategy: concentrated levered-ETF momentum, measured against MPPM(gamma=10).
-// gamma = 10 punishes variance so steeply that the score behaves like a
-// geometric-growth objective: steady positive closes beat lottery bets. Each
-// NYSE session the bot:
+// Strategy: concentrated levered-ETF momentum, scored on MPPM(gamma=10). gamma=10
+// punishes variance so steeply that the score behaves like a geometric-growth
+// objective: steady positive closes beat lottery bets. Each NYSE session the bot:
 //   1. ranks a fixed universe of 2x/3x index and sector ETFs by a blend of
 //      10- and 20-day close-to-close momentum (only completed daily bars,
 //      never today's partial candle);
 //   2. goes long the top K names with positive momentum, gross notional up
 //      to GROSS x equity, split into order chunks below the venue's 25%-of-
 //      equity per-order size cap;
-//   3. holds through the close (the daily split is close-to-close) and
-//      rebalances each morning;
-//   4. enforces a per-day portfolio stop (flatten and stand aside) plus an
-//      optional profit lock, so one bad session cannot wreck the score.
+//   3. rotates out of names that dropped from the picks, holds into the
+//      close-to-close split, and re-ranks each morning;
+//   4. enforces a per-day portfolio stop (flatten and stand aside for the rest
+//      of the day) so one bad session cannot wreck the score.
 //
 // Stdlib only (Node 22+): node:fs, node:path, global fetch.
 // Live keys are read from env or ~/.predicted/agent.json - never committed.
@@ -27,16 +26,18 @@
 //   RACE_COUNTER_FILE                monotonic order counter (default ~/.predicted-bot-counter.txt)
 //   STATE_FILE                       day-state JSON (default ~/.predicted-bot-state.json)
 //   LOG_FILE                         jsonl trade log (default ~/.predicted-bot-log.jsonl)
+//   LOCK_FILE                        single-instance lock (default ~/.predicted-bot.lock)
 //   DRY_RUN=1                        plan and log only, no orders
 //   ONCE=1                           one cycle then exit
-//   K (2)  GROSS (2.0)  STOP (0.025)  DAILY_STOP (0.03)  TAKE (0)
+//   FORCE_WINDOW=1                   ignore the NYSE session clock (tests only)
+//   K (2)  GROSS (2.0)  STOP (0.03)  TAKE (0)
 //   LB_SHORT (10)  LB_LONG (20)  POLL_MS (20000)  UNIVERSE (csv)
 //   TRADE_DATES                      csv of YYYY-MM-DD ET dates to trade (default: any weekday session)
 //
 // Run on a machine that stays on during NYSE hours:
 //   CT_API_KEY=... RACE_COMMIT8=<commit8> node bot/bot.mjs
 
-import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 
@@ -56,16 +57,18 @@ const CONFIG = {
   dailyStop: Number(process.env.DAILY_STOP ?? 0.03),
   take: Number(process.env.TAKE ?? 0),
   entryFromMin: 9 * 60 + 35,       // 09:35 ET
-  entryUntilMin: 10 * 60 + 30,     // 10:30 ET: no new adds after this
+  entryUntilMin: 10 * 60 + 30,     // 10:30 ET: no adds after this
   pollMs: Math.max(5000, Number(process.env.POLL_MS ?? 20000)),
   once: process.env.ONCE === '1',
   dryRun: process.env.DRY_RUN === '1',
+  forceWindow: process.env.FORCE_WINDOW === '1',
   tradeDates: (process.env.TRADE_DATES ?? '').split(',').map((s) => s.trim()).filter(Boolean),
 };
 
 const STATE_FILE = process.env.STATE_FILE ?? join(homedir(), '.predicted-bot-state.json');
 const COUNTER_FILE = process.env.RACE_COUNTER_FILE ?? join(homedir(), '.predicted-bot-counter.txt');
 const LOG_FILE = process.env.LOG_FILE ?? join(homedir(), '.predicted-bot-log.jsonl');
+const LOCK_FILE = process.env.LOCK_FILE ?? join(homedir(), '.predicted-bot.lock');
 
 function readAgentKey() {
   try {
@@ -166,7 +169,16 @@ function blendedMomentum(bars, lbShort, lbLong) {
   return 0.5 * mS + 0.5 * mL;
 }
 
-function pickTargets(barsBySymbol, equity) {
+async function computePlan(et, equity) {
+  const barsBySymbol = {};
+  await Promise.all(CONFIG.universe.map(async (s) => {
+    try {
+      const bars = await yahooDaily(s);
+      // Drop today's partial candle: momentum uses completed sessions only.
+      while (bars.length && etDateOf(bars[bars.length - 1].t) >= et.ymd) bars.pop();
+      barsBySymbol[s] = bars;
+    } catch (e) { log('bars', s, e.message); }
+  }));
   const scores = {};
   for (const sym of CONFIG.universe) {
     const bars = barsBySymbol[sym];
@@ -177,8 +189,7 @@ function pickTargets(barsBySymbol, equity) {
   const ranked = Object.entries(scores).sort((a, b) => b[1] - a[1]);
   const picks = ranked.filter(([, m]) => m > 0).slice(0, CONFIG.k).map(([s]) => s);
   const perName = picks.length ? (CONFIG.gross * equity) / picks.length : 0;
-  const targets = new Map(picks.map((s) => [s, perName]));
-  return { scores, ranked, picks, targets };
+  return { picks, perName: Number(perName.toFixed(2)), top: ranked.slice(0, 4).map(([s, m]) => `${s}:${(m * 100).toFixed(1)}%`).join(' ') };
 }
 
 // ---- orders: client_order_id = mf1.<commit8>.<n>, n monotonic across restarts ----
@@ -224,11 +235,11 @@ async function closeAllPositions(positions) {
 async function cycle() {
   const et = etParts();
   const nowMin = minutesOfDay(et);
-  const inSession = isTradeDay(et) && nowMin >= 9 * 60 + 30 && nowMin <= 15 * 60 + 58;
-  const st = loadState();
-  const day = (st.days[et.ymd] ??= { startEquity: null, opened: false, stopped: false, note: '' });
+  const inSession = CONFIG.forceWindow || (isTradeDay(et) && nowMin >= 9 * 60 + 30 && nowMin <= 15 * 60 + 58);
+  if (!inSession) { log('outside NYSE regular session', et.ymd, `${et.hour}:${String(et.minute).padStart(2, '0')} ET`); return; }
 
-  if (!inSession) { log('outside NYSE regular session', et.ymd, `${et.hour}:${String(et.minute).padStart(2, '0')} ET - sleeping`); return; }
+  const st = loadState();
+  const day = (st.days[et.ymd] ??= { startEquity: null, stopped: false, note: '' });
 
   const [account, positions] = await Promise.all([api('/v1/account'), api('/v1/positions')]);
   const equity = Number(account.equity);
@@ -257,21 +268,17 @@ async function cycle() {
   }
 
   // New entries / top-ups only in the morning window.
-  if (nowMin < CONFIG.entryFromMin) return;
-  if (nowMin > CONFIG.entryUntilMin) return;
+  if (!CONFIG.forceWindow) {
+    if (nowMin < CONFIG.entryFromMin) return;
+    if (nowMin > CONFIG.entryUntilMin) return;
+  }
 
-  const barsBySymbol = {};
-  await Promise.all(CONFIG.universe.map(async (s) => {
-    try {
-      const bars = await yahooDaily(s);
-      // Drop today's partial candle: momentum uses completed sessions only.
-      while (bars.length && etDateOf(bars[bars.length - 1].t) >= et.ymd) bars.pop();
-      barsBySymbol[s] = bars;
-    } catch (e) { log('bars', s, e.message); }
-  }));
-  const { scores, ranked, picks, targets } = pickTargets(barsBySymbol, equity);
-  log('equity', equity.toFixed(2), 'dayRet', `${(dayRet * 100).toFixed(2)}%`, 'picks', picks.join(',') || '(cash)',
-    'top', ranked.slice(0, 4).map(([s, m]) => `${s}:${(m * 100).toFixed(1)}%`).join(' '));
+  if (!day.plan) {
+    day.plan = await computePlan(et, equity);
+    saveState(st);
+    log('plan', et.ymd, 'equity', equity.toFixed(2), 'picks', day.plan.picks.join(',') || '(cash)', 'perName', day.plan.perName, 'top', day.plan.top);
+  }
+  const { picks, perName } = day.plan;
 
   // Exit names that are no longer targets.
   for (const p of stockPos) {
@@ -281,27 +288,41 @@ async function cycle() {
       await sleep(800);
     }
   }
-  // Enter / add toward target notional in chunks <= 24% of equity (venues size_cap is 25%).
+  // Enter / add toward target notional in chunks <= 24% of equity (venue size_cap is 25%).
   for (const sym of picks) {
     let have = held.get(sym) ?? 0;
-    const target = targets.get(sym) ?? 0;
     let guard = 0;
-    while (target - have > equity * 0.01 && guard < 8) {
-      const chunk = Math.min(target - have, equity * 0.24);
+    while (perName - have > equity * 0.01 && guard < 8) {
+      const chunk = Math.min(perName - have, equity * 0.24);
       const res = await place({ symbol: sym, side: 'buy', notional: chunk });
       guard += 1;
       await sleep(900);
       if (!res || res.error) break;
-      const filledNotional = Number(res.order?.filled_qty ?? 0) * Number(res.order?.avg_fill_price ?? 0) || chunk;
-      have += filledNotional;
-      if (filledNotional < chunk * 0.5) break; // volume cap likely: try again next cycle
+      const fq = Number(res.order?.filled_qty ?? 0);
+      const px = Number(res.order?.avg_fill_price ?? 0);
+      have += fq > 0 && px > 0 ? fq * px : chunk;
     }
   }
-  day.opened = true; saveState(st);
+}
+
+// ---- single instance ----
+function acquireLock() {
+  try {
+    if (existsSync(LOCK_FILE)) {
+      const pid = Number(readFileSync(LOCK_FILE, 'utf8').trim());
+      if (pid && pid !== process.pid) {
+        try { process.kill(pid, 0); log('another instance is running, pid', pid); return false; } catch { /* stale */ }
+      }
+    }
+    writeFileSync(LOCK_FILE, String(process.pid));
+    process.on('exit', () => { try { if (Number(readFileSync(LOCK_FILE, 'utf8')) === process.pid) unlinkSync(LOCK_FILE); } catch { /* ignore */ } });
+    return true;
+  } catch (e) { log('lock failed', e.message); return true; }
 }
 
 async function main() {
   if (!CONFIG.dryRun && !/^[0-9a-f]{8}$/.test(COMMIT8)) throw new Error('RACE_COMMIT8 must be 8 hex chars');
+  if (!CONFIG.once && !acquireLock()) return;
   log(`Kestrel Momentum bot up: k=${CONFIG.k} gross=${CONFIG.gross} stop=${CONFIG.dailyStop} universe=${CONFIG.universe.length} dry=${CONFIG.dryRun}`);
   if (CONFIG.once) { await cycle(); return; }
   for (;;) {
