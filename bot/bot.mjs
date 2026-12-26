@@ -169,11 +169,19 @@ function blendedMomentum(bars, lbShort, lbLong) {
   return 0.5 * mS + 0.5 * mL;
 }
 
+async function fetchBarsWithRetry(symbol, tries = 3) {
+  let lastErr = null;
+  for (let i = 0; i < tries; i += 1) {
+    try { return await yahooDaily(symbol); } catch (e) { lastErr = e; await sleep(400 * (i + 1)); }
+  }
+  throw lastErr;
+}
+
 async function computePlan(et, equity) {
   const barsBySymbol = {};
   await Promise.all(CONFIG.universe.map(async (s) => {
     try {
-      const bars = await yahooDaily(s);
+      const bars = await fetchBarsWithRetry(s);
       // Drop today's partial candle: momentum uses completed sessions only.
       while (bars.length && etDateOf(bars[bars.length - 1].t) >= et.ymd) bars.pop();
       barsBySymbol[s] = bars;
@@ -185,6 +193,13 @@ async function computePlan(et, equity) {
     if (!bars) continue;
     const m = blendedMomentum(bars, CONFIG.lbShort, CONFIG.lbLong);
     if (m != null) scores[sym] = m;
+  }
+  // A quote-feed outage must not be mistaken for "no momentum": require a
+  // working majority of the universe, else return null and retry next cycle.
+  const minScored = Math.max(1, Math.ceil(CONFIG.universe.length / 2));
+  if (Object.keys(scores).length < minScored) {
+    log('plan unavailable: only', Object.keys(scores).length, 'of', CONFIG.universe.length, 'symbols scored - will retry');
+    return null;
   }
   const ranked = Object.entries(scores).sort((a, b) => b[1] - a[1]);
   const picks = ranked.filter(([, m]) => m > 0).slice(0, CONFIG.k).map(([s]) => s);
@@ -232,11 +247,18 @@ async function closeAllPositions(positions) {
 }
 
 // ---- one cycle of the loop ----
+let lastIdleLog = 0;
 async function cycle() {
   const et = etParts();
   const nowMin = minutesOfDay(et);
   const inSession = CONFIG.forceWindow || (isTradeDay(et) && nowMin >= 9 * 60 + 30 && nowMin <= 15 * 60 + 58);
-  if (!inSession) { log('outside NYSE regular session', et.ymd, `${et.hour}:${String(et.minute).padStart(2, '0')} ET`); return; }
+  if (!inSession) {
+    if (Date.now() - lastIdleLog > 30 * 60 * 1000) {
+      lastIdleLog = Date.now();
+      log('outside NYSE regular session', et.ymd, `${et.hour}:${String(et.minute).padStart(2, '0')} ET`);
+    }
+    return;
+  }
 
   const st = loadState();
   const day = (st.days[et.ymd] ??= { startEquity: null, stopped: false, note: '' });
@@ -274,7 +296,9 @@ async function cycle() {
   }
 
   if (!day.plan) {
-    day.plan = await computePlan(et, equity);
+    const plan = await computePlan(et, equity);
+    if (!plan) return; // feed unavailable: retry on the next cycle, place nothing
+    day.plan = plan;
     saveState(st);
     log('plan', et.ymd, 'equity', equity.toFixed(2), 'picks', day.plan.picks.join(',') || '(cash)', 'perName', day.plan.perName, 'top', day.plan.top);
   }
